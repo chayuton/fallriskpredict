@@ -70,6 +70,8 @@ python predict_trials.py --frames full_landmarks/frames_30fps_all33.csv --model 
 
 ถ้าโมเดลของคุณ train ด้วยข้อมูลอื่น (ไม่เคยเห็น 4 คนนี้) ผลนี้คือการทดสอบภายนอกโดยตรง ตรวจให้ลำดับ feature และคลาสตรงกับตอน train (FEATURE_COLS, CLASS_NAMES ใน config.py) แล้วอัปโหลด my_predictions.csv แทน `upload/predictions.csv`
 
+หรือไม่ต้องรัน `predict_trials.py`: `python export_web_model.py --model my_gru.keras --out web_model.json` แล้วในเว็บแอปเลือก `web_model.json` กับ `full_landmarks/frames_30fps_all33.csv` (ช่อง frames) เว็บจะคำนวณค่าทำนายในเบราว์เซอร์ให้
+
 หรือ train GRU ใหม่ด้วย LOSO: `python loso.py --frames full_landmarks/frames_30fps_all33.csv --mode all --out results_gmdcsa24`
 
 ## 7. แหล่งที่มาและสิทธิ์การใช้

@@ -84,31 +84,199 @@ async function gzip(text) {
   return { body: await new Response(stream).blob(), gz: true };
 }
 
-$("f-preds").addEventListener("change", async (e) => {
-  const f = e.target.files[0]; const box = $("pos-box"), list = $("pos-list");
-  list.innerHTML = ""; box.hidden = true;
-  if (!f) return;
-  const head = await parseHeader(f);
-  const probs = head.filter((c) => c.startsWith("prob_"));
-  if (head.includes("p_pos") || !probs.length) return;
+// checkboxes for the classes counted as a warning; `positive` = class names to tick (else guessed)
+function fillPos(probs, positive = null) {
+  const box = $("pos-box"), list = $("pos-list");
+  list.innerHTML = ""; box.hidden = !probs.length;
   for (const c of probs) {
     const name = c.slice(5);
-    const on = /loss|balance|pre/i.test(name) || (probs.length === 2 && c === probs[1]);
+    const on = positive ? positive.includes(name) : /loss|balance|pre/i.test(name) || (probs.length === 2 && c === probs[1]);
     list.insertAdjacentHTML("beforeend", `<label><input type="checkbox" value="${esc(c)}" ${on ? "checked" : ""}> ${esc(name)}</label>`);
   }
-  box.hidden = false;
+}
+
+$("f-preds").addEventListener("change", async (e) => {
+  const f = e.target.files[0];
+  fillPos([]);
+  if (!f) { if (computed) useComputed(); return; }
+  $("preds-src").hidden = true;
+  const head = await parseHeader(f);
+  if (!head.includes("p_pos")) fillPos(head.filter((c) => c.startsWith("prob_")));
 });
+
+// ---------------------------------------------------------------- Keras model in the browser
+let webModel = null;     // { spec (parsed), json (text), file }
+let computed = null;     // { file: File (predictions CSV), key, summary }
+
+$("f-model").addEventListener("change", async (e) => {
+  const f = e.target.files[0]; webModel = null; $("dl-preds").hidden = true;
+  if (!f) { $("model-info").textContent = "ยังไม่ได้เลือกโมเดล"; return; }
+  try {
+    const json = await readText(f), spec = KerasEngine.parseSpec(json);
+    webModel = { spec, json, file: f };
+    const folds = spec.models.filter((m) => m.subjects), def = spec.models.find((m) => !m.subjects);
+    const rnn = spec.models[0].layers.filter((l) => l.type !== "InputLayer").map((l) => l.type + (l.config.units ? `(${l.config.units})` : "")).join(" → ");
+    $("model-info").innerHTML = `<b>${esc(f.name)}</b>: ${spec.models.length} โมเดล` +
+      (folds.length ? ` (LOSO ${folds.length} fold, ${folds.reduce((a, m) => a + m.subjects.length, 0)} คน${def ? " + โมเดลสำหรับคนนอก fold" : ""})` : "") +
+      `<br>${esc(rnn)}<br>หน้าต่าง ${spec.window} เฟรม × ${spec.features.length} feature, คลาส ${spec.classNames.map(esc).join(", ")} (เตือน: ${spec.positive.map(esc).join(", ")})`;
+  } catch (err) { $("model-info").textContent = String(err.message || err); }
+});
+
+// read frames.csv with all feature columns the model needs -> per-video Float32Array
+function readModelFrames(file, spec) {
+  return new Promise((resolve, reject) => {
+    let idx = null, rows = 0, nanCount = 0, failed = false;
+    // Papa calls complete() synchronously inside abort(), so mark the failure first
+    const fail = (parser, msg) => { failed = true; reject(new Error(msg)); parser.abort(); };
+    const videos = new Map(), f = spec.features.length;
+    Papa.parse(file, {
+      skipEmptyLines: true, chunkSize: 4 * 1024 * 1024,
+      chunk: (r, parser) => {
+        for (const row of r.data) {
+          if (failed) return;
+          if (!idx) {
+            const pos = Object.fromEntries(row.map((c, i) => [c.trim(), i]));
+            const miss = [...FRAME_REQ, ...spec.features].filter((c) => !(c in pos));
+            if (miss.length) {
+              return fail(parser, `frames.csv ไม่มีคอลัมน์ที่โมเดลใช้ ${miss.length} คอลัมน์ เช่น ${miss.slice(0, 4).join(", ")} ` +
+                "(ใช้ไฟล์ landmark ครบ เช่น full_landmarks/frames_30fps_all33.csv)");
+            }
+            idx = { s: pos.subject_id, v: pos.video_id, fr: pos.frame_idx, feats: spec.features.map((c) => pos[c]) };
+            continue;
+          }
+          const vid = row[idx.v];
+          let g = videos.get(vid);
+          if (!g) { g = { subject: row[idx.s], frames: [], rows: [] }; videos.set(vid, g); }
+          if (row[idx.s] !== g.subject) return fail(parser, `video ${vid} มีหลาย subject_id`);
+          const x = new Float32Array(f);
+          for (let j = 0; j < f; j++) { const v = parseFloat(row[idx.feats[j]]); x[j] = v; if (Number.isNaN(v)) nanCount++; }
+          g.frames.push(+row[idx.fr]); g.rows.push(x); rows++;
+        }
+      },
+      complete: () => {
+        if (failed) return;
+        if (!idx) return reject(new Error("frames.csv ว่าง"));
+        for (const [vid, g] of videos) {   // sort by frame_idx like load_frames()
+          const order = g.frames.map((_, i) => i).sort((a, b) => g.frames[a] - g.frames[b]);
+          const data = new Float32Array(order.length * f), frames = new Array(order.length);
+          order.forEach((o, k) => { data.set(g.rows[o], k * f); frames[k] = g.frames[o]; });
+          for (let k = 1; k < frames.length; k++) if (frames[k] === frames[k - 1]) return reject(new Error(`video ${vid}: frame_idx ${frames[k]} ซ้ำ`));
+          videos.set(vid, { subject: g.subject, frames, data, n: frames.length });
+        }
+        resolve({ videos, rows, nanCount });
+      },
+      error: reject,
+    });
+  });
+}
+
+async function computePredictions() {
+  const ff = $("f-frames").files[0];
+  if (!webModel) throw new Error("เลือกไฟล์ web_model.json ก่อน");
+  if (!ff) throw new Error("เลือก frames.csv (landmark ครบตามที่โมเดลใช้) ก่อน");
+  const key = `${ff.name}|${ff.size}|${ff.lastModified}|${webModel.file.name}|${webModel.file.size}|${webModel.file.lastModified}`;
+  if (computed && computed.key === key) return computed;
+  const spec = webModel.spec, K = spec.classNames.length, W = spec.window;
+  const prog = $("predict-prog"); prog.hidden = false; prog.value = 0;
+  setStatus("กำลังอ่าน landmark สำหรับโมเดล…");
+  const { videos, rows, nanCount } = await readModelFrames(ff, spec);
+  const noModel = [...new Set([...videos.values()].map((g) => g.subject))].filter((s) => !KerasEngine.modelForSubject(spec, s));
+  if (noModel.length) throw new Error(`ไม่มีโมเดลสำหรับผู้ทดลอง ${noModel.slice(0, 6).join(", ")} (export ด้วย --model เพิ่มสำหรับคนที่ไม่อยู่ใน LOSO fold)`);
+
+  const t0 = performance.now(), list = [...videos.entries()].filter(([, g]) => g.n >= W);
+  const total = list.reduce((a, [, g]) => a + g.n - W + 1, 0);
+  const nWorkers = Math.max(1, Math.min(list.length, (navigator.hardwareConcurrency || 2) - 1, 8));
+  const results = new Map();
+  let done = 0, next = 0;
+  setStatus(`กำลังคำนวณ ${total.toLocaleString()} หน้าต่างด้วย ${nWorkers} worker…`);
+  await new Promise((resolve, reject) => {
+    const workers = [];
+    let failed = false, active = 0;
+    const finish = (err) => { workers.forEach((w) => w.terminate()); err ? reject(err) : resolve(); };
+    const feed = (w) => {
+      if (failed) return;
+      if (next >= list.length) { if (--active === 0) finish(); return; }
+      const [vid, g] = list[next++];
+      const data = g.data.slice();   // copy so the original survives the transfer
+      w.postMessage({ type: "video", id: vid, subject: g.subject, n: g.n, f: spec.features.length, data }, [data.buffer]);
+    };
+    for (let i = 0; i < nWorkers; i++) {
+      const w = new Worker("/predict-worker.js"); workers.push(w); active++;
+      w.onerror = (e) => { failed = true; finish(new Error("worker: " + (e.message || "error"))); };
+      w.onmessage = (e) => {
+        const m = e.data;
+        if (m.type === "ready") return feed(w);
+        if (m.type === "error") { failed = true; return finish(new Error(`video ${m.id}: ${m.error}`)); }
+        results.set(m.id, m); done += videos.get(m.id).n - W + 1;
+        prog.value = done / total;
+        setStatus(`กำลังคำนวณ ${Math.round(100 * done / total)}% (${done.toLocaleString()}/${total.toLocaleString()} หน้าต่าง)`);
+        feed(w);
+      };
+      w.postMessage({ type: "spec", json: webModel.json });
+    }
+  });
+
+  const probCols = spec.classNames.map((c) => `prob_${c}`);
+  const lines = [["subject_id", "video_id", "frame_idx", "model", ...probCols].join(",")];
+  const q = (s) => (/[",\n]/.test(s) ? `"${String(s).replace(/"/g, '""')}"` : s);
+  for (const [vid, g] of videos) {
+    const r = results.get(vid); if (!r) continue;
+    for (let w = 0; w + W - 1 < g.n; w++) {
+      const p = []; for (let k = 0; k < K; k++) p.push(r.p[w * K + k].toFixed(6));
+      lines.push([q(g.subject), q(vid), g.frames[w + W - 1], q(r.model), ...p].join(","));
+    }
+  }
+  const skipped = videos.size - list.length;
+  const file = new File([lines.join("\n") + "\n"], "predictions_keras_browser.csv", { type: "text/csv" });
+  computed = { key, file, probCols, positive: spec.positive,
+    summary: `${total.toLocaleString()} เฟรมจาก ${list.length} วิดีโอ (${((performance.now() - t0) / 1000).toFixed(1)} s)` +
+      (skipped ? `, ข้าม ${skipped} วิดีโอที่สั้นกว่า ${W} เฟรม` : "") + (nanCount ? `, มีค่าว่าง/NaN ${nanCount.toLocaleString()} ค่า (ค่าทำนายของหน้าต่างนั้นเป็น NaN)` : "") };
+  prog.hidden = true;
+  $("f-preds").value = "";
+  useComputed();
+  return computed;
+}
+
+function useComputed() {
+  fillPos(computed.probCols, computed.positive);
+  $("preds-src").textContent = `ใช้ค่าทำนายจากโมเดล Keras: ${computed.summary}`;
+  $("preds-src").hidden = false; $("dl-preds").hidden = false;
+}
+
+$("predict").addEventListener("click", () => call(async () => {
+  const c = await computePredictions();
+  setStatus(`คำนวณค่าทำนายเสร็จ ${c.summary}`, "ok");
+}));
+$("dl-preds").addEventListener("click", () => {
+  if (!computed) return;
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(computed.file); a.download = computed.file.name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+});
+
+// a new frames file or model makes earlier browser predictions stale
+function dropComputed() {
+  if (!computed) return;
+  computed = null; $("preds-src").hidden = true; $("dl-preds").hidden = true;
+  if (!$("f-preds").files[0]) fillPos([]);
+}
+$("f-frames").addEventListener("change", dropComputed);
+$("f-model").addEventListener("change", dropComputed);
 
 // ---------------------------------------------------------------- run
 async function call(fn) {
-  $("run").disabled = $("demo").disabled = true;
-  try { await fn(); } catch (err) { setStatus(String(err.message || err), "bad"); }
-  finally { $("run").disabled = $("demo").disabled = false; }
+  const btns = ["run", "demo", "predict"].map($);
+  btns.forEach((b) => { b.disabled = true; });
+  try { await fn(); } catch (err) { setStatus(String(err.message || err), "bad"); $("predict-prog").hidden = true; }
+  finally { btns.forEach((b) => { b.disabled = false; }); }
 }
 
 $("run").addEventListener("click", () => call(async () => {
-  const ff = $("f-frames").files[0], ft = $("f-trials").files[0], fp = $("f-preds").files[0];
-  if (!ff || !ft || !fp) throw new Error("เลือกไฟล์ให้ครบทั้ง 3 ไฟล์");
+  const ff = $("f-frames").files[0], ft = $("f-trials").files[0];
+  let fp = $("f-preds").files[0];
+  if (!fp && webModel && ff) fp = (await computePredictions()).file;   // predictions from the Keras model
+  else if (!fp && computed) fp = computed.file;
+  if (!ff || !ft || !fp) throw new Error("เลือกไฟล์ให้ครบทั้ง 3 ไฟล์ (หรือเลือก web_model.json แทน predictions.csv)");
   setStatus("กำลังอ่านไฟล์…");
   const [frames, trials, preds] = await Promise.all([readFrames(ff), readText(ft), readPreds(fp)]);
   const payload = JSON.stringify({ frames, trials, preds, settings: settings(), grid: $("s-grid").checked });

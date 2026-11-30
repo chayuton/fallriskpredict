@@ -14,6 +14,7 @@
 | `make_demo_data.py` | สร้างข้อมูลจำลองไว้ทดลองรันเท่านั้น (ตัวเลขที่ได้ไม่มีความหมาย) | – |
 | `prepare_open_data.py` | แปลงชุดข้อมูลเปิด (OmniFall: UP-Fall, CMDFall, CAUCAFall, Le2i, GMDCSA24 …, URFD) เป็น frames.csv / trials.csv ดู **README_open_data.md** | R1 ข้อ 1, R2 ข้อ 1, 4 |
 | `get_public_data.py` | ดาวน์โหลด URFD และ label ของ OmniFall อัตโนมัติ แล้วพิมพ์คำสั่งแปลงข้อมูลขั้นต่อไป | R1 ข้อ 1, R2 ข้อ 1 |
+| `export_web_model.py`, `webmodel.py` | แปลงโมเดล Keras (.keras/.h5 หรือทุก fold ของ LOSO) เป็น `web_model.json` ให้เว็บแอปคำนวณค่าทำนายในเบราว์เซอร์ ตรวจผลเทียบกับ `keras.predict()` ทุกครั้ง | ใช้ประกอบ lead time / ablation |
 | `datasets/gmdcsa24/` | สร้างชุด GMDCSA24 พร้อมอัปโหลดเข้าเว็บแอป (frames, trials, predictions แบบ LOSO, ภาพตรวจจุดกระแทก) ดู `datasets/gmdcsa24/README_TH.md` | R1 ข้อ 1–2, R2 ข้อ 1–2 |
 
 ## เว็บแอป (https://fallriskpredict.vercel.app)
@@ -25,14 +26,34 @@
 - กราฟไทม์ไลน์ตัวอย่าง และข้อความสรุปภาษาอังกฤษสำหรับบทความ
 - ดาวน์โหลดผลเป็น CSV / JSON ได้
 
+### คำนวณค่าทำนายจากโมเดล Keras ในเบราว์เซอร์ (ไม่ต้องมี predictions.csv)
+
+```bash
+python export_web_model.py --model models/final.keras --out web_model.json              # โมเดลเดียว (เช่น ทดสอบภายนอก)
+python export_web_model.py --loso-dir models/loso --out web_model.json                  # ทุก fold ของ loso.py
+python export_web_model.py --loso-dir models/loso --model models/final.keras \
+       --check-frames data/frames.csv --out web_model.json                              # + โมเดลสำหรับคนนอก fold, ตรวจกับข้อมูลจริง
+```
+
+ในเว็บ เปิด "ไม่มี predictions.csv? คำนวณค่าทำนายจากโมเดล Keras ในเบราว์เซอร์" เลือก `web_model.json` แล้วเลือก frames.csv ที่มี landmark ครบตามที่โมเดลใช้ (เช่น `lm0_x … lm32_v`) กด "วิเคราะห์ไฟล์ของฉัน" ได้เลย หรือกด "คำนวณค่าทำนาย" ก่อนแล้วดาวน์โหลด `predictions_keras_browser.csv` (รูปแบบเดียวกับ `oof_predictions.csv`)
+
+- โมเดลรันใน Web Worker ด้วย JavaScript (`public/keras-engine.js`) ไม่ใช้ TensorFlow.js และไม่ส่ง landmark ครบหรือโมเดลไปที่เซิร์ฟเวอร์ ส่งเฉพาะ p_pos ตอนวิเคราะห์ จึงไม่ติดข้อจำกัด 4.3 MB ของ landmark 33 จุด
+- `--loso-dir`: แต่ละวิดีโอถูกทำนายด้วย fold ที่ไม่เคยเห็นผู้ทดลองคนนั้น (เหมือน `predict_trials.py --loso-dir`) ถ้ามีผู้ทดลองที่ไม่อยู่ใน fold ใดต้องใส่ `--model` เพิ่ม
+- ชื่อคลาส คลาสเตือน และความยาวหน้าต่างอ่านจาก `config.py` ลำดับ feature มาจาก `FEATURE_COLS` หรือ `--features-from frames.csv` (ค่าเริ่มต้น `lm0_x, lm0_y, lm0_z, lm0_v, …, lm32_v`)
+- Scaler ของ fold (STANDARDIZE) ถูกรวมในไฟล์ให้อัตโนมัติ
+- layer ที่รองรับ: GRU (reset_after ทั้งสองแบบ), LSTM, SimpleRNN, Dense, Conv1D, BatchNormalization, LayerNormalization, Dropout ทุกแบบ, Activation, Flatten, GlobalAverage/MaxPooling1D ต่อกันเป็นสายเดียว (Sequential หรือ Functional แบบเส้นตรง) โมเดลที่มี Bidirectional, Attention, Masking หรือหลายทางเข้าจะ export ไม่ผ่านพร้อมบอกเหตุผล
+- ความถูกต้อง: สคริปต์เทียบกับ `keras.predict()` ก่อนเขียนไฟล์ (ต่างไม่เกิน 1e-4 ไม่เช่นนั้นหยุด) และ `tests/test_web_model.py` เทียบ JavaScript กับ NumPy บนข้อมูลจำลอง (LOSO 8 fold, 16,588 หน้าต่าง) ค่าจากเบราว์เซอร์ต่างจาก `predict_trials.py` ไม่เกิน 1e-6
+- ความเร็วประมาณ 0.6 ms ต่อหน้าต่างต่อ CPU core สำหรับ GRU ในบทความ (GMDCSA24 38,514 หน้าต่างใช้ราว 5–25 วินาที ขึ้นกับจำนวน core)
+
 เบราว์เซอร์ตัดเหลือเฉพาะคอลัมน์ที่ใช้ (subject/video/frame, timestamp, lm11/12/23/24) แล้วบีบอัดก่อนส่ง ขนาดหลังบีบอัดต้องไม่เกิน 4.3 MB (ประมาณ frames.csv ดิบ 100 MB) เซิร์ฟเวอร์ประมวลผลในหน่วยความจำและไม่เก็บไฟล์ ปุ่ม "ลองกับข้อมูลจำลอง" ใช้ดูรูปแบบผลลัพธ์ได้โดยไม่ต้องมีไฟล์
 
 | ส่วน | ไฟล์ |
 |---|---|
 | หน้าเว็บ | `public/index.html`, `public/app.js`, `public/style.css` |
+| โมเดล Keras ในเบราว์เซอร์ | `public/keras-engine.js`, `public/predict-worker.js` (ต้นแบบ NumPy: `webmodel.py`) |
 | API วิเคราะห์ | `api/analyze.py` (POST ไฟล์, GET `?demo=1`) → `webapp/analysis.py` (ใช้ `decision.py` ตัวเดียวกับสคริปต์) |
 | self-test | `api/selftest.py` |
-| ทดสอบ | `python tests/test_webapp.py` |
+| ทดสอบ | `python tests/test_webapp.py`, `python tests/test_web_model.py` (ต้องมี Node; ส่วนเทียบ Keras ต้องมี TensorFlow) |
 
 การ train GRU และการดึง landmark ด้วย MediaPipe ยังต้องรันบนเครื่องของคุณ (TensorFlow ใหญ่เกินที่ Vercel รับได้) Vercel ติดตั้งแค่ `requirements.txt` (numpy, pandas) ส่วนสคริปต์ทั้งหมดใช้ `requirements-full.txt` push ขึ้น `main` แล้ว Vercel จะ deploy production ให้อัตโนมัติ
 

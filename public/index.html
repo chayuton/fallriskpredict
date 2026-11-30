@@ -7,6 +7,7 @@
 <link rel="stylesheet" href="/style.css">
 <script src="https://cdn.jsdelivr.net/npm/papaparse@5.4.1/papaparse.min.js" defer></script>
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js" defer></script>
+<script src="/keras-engine.js" defer></script>
 <script src="/app.js" defer></script>
 </head>
 <body>
@@ -34,9 +35,29 @@
       <label class="file">
         <span class="lbl">predictions.csv <em>ค่าทำนายของ GRU</em></span>
         <input type="file" id="f-preds" accept=".csv,text/csv">
-        <small>oof_predictions.csv จาก loso.py (prob_*) หรือไฟล์ที่มีคอลัมน์ p_pos</small>
+        <small>oof_predictions.csv จาก loso.py (prob_*) หรือไฟล์ที่มีคอลัมน์ p_pos หรือคำนวณจากโมเดล Keras ด้านล่าง</small>
+        <small id="preds-src" class="src" hidden></small>
       </label>
     </div>
+    <details class="model-box" id="model-box">
+      <summary>ไม่มี predictions.csv? คำนวณค่าทำนายจากโมเดล Keras ในเบราว์เซอร์</summary>
+      <div class="files">
+        <label class="file">
+          <span class="lbl">web_model.json <em>โมเดล Keras ที่ export แล้ว</em></span>
+          <input type="file" id="f-model" accept=".json,application/json">
+          <small>สร้างจากไฟล์ .keras ด้วย <code>python export_web_model.py --model my_gru.keras</code> หรือ <code>--loso-dir models/loso</code> (ให้แต่ละคนถูกทำนายด้วย fold ที่ไม่เคยเห็นคนนั้น) frames.csv ต้องมี landmark ครบทุกคอลัมน์ที่โมเดลใช้</small>
+        </label>
+        <div class="model-info">
+          <div id="model-info" class="note">ยังไม่ได้เลือกโมเดล</div>
+          <div class="actions">
+            <button id="predict">คำนวณค่าทำนาย</button>
+            <button id="dl-preds" class="small" hidden>ดาวน์โหลด predictions.csv</button>
+          </div>
+          <progress id="predict-prog" max="1" value="0" hidden></progress>
+        </div>
+      </div>
+      <p class="note">โมเดลและ landmark ครบ 33 จุดประมวลผลในเครื่องของคุณทั้งหมด เมื่อกดวิเคราะห์ เว็บส่งเฉพาะค่าความน่าจะเป็นของคลาสเตือน (p_pos) ไปที่เซิร์ฟเวอร์ ไม่ต้องใช้ Python หรือ TensorFlow บนเซิร์ฟเวอร์</p>
+    </details>
     <div id="pos-box" class="pos" hidden>
       <span class="lbl">คลาสที่นับเป็นสัญญาณเตือน:</span> <span id="pos-list"></span>
     </div>
@@ -119,7 +140,7 @@
 
 <footer class="wrap">
   <a href="https://github.com/chayuton/fallriskpredict">GitHub</a> · <a href="/api/selftest">self-test</a> ·
-  การ train GRU และดึง landmark ด้วย MediaPipe ทำบนเครื่องของคุณด้วยสคริปต์ใน repo
+  การ train GRU และดึง landmark ด้วย MediaPipe ทำบนเครื่องของคุณด้วยสคริปต์ใน repo ส่วนค่าทำนายจากโมเดล Keras คำนวณในเบราว์เซอร์ได้
 </footer>
 </body>
 </html>
